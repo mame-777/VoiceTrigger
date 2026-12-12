@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voice Trigger - 音声キーワード再生</title>
+<style>
+:root{color-scheme:dark;--bg:#10141d;--panel:#1b2331;--panel2:#242e40;--text:#f3f6fb;--muted:#aab6c8;--accent:#72e0b0;--danger:#ff7c88;--line:#354258}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at top,#1b2a38,var(--bg) 55%);color:var(--text);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:32px auto;padding:0 16px 48px}.hero,.panel{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:22px;margin-bottom:16px;box-shadow:0 10px 30px #0002}
+h1{margin:0 0 4px;font-size:clamp(25px,5vw,36px)}h2{font-size:19px;margin:0 0 14px}.sub,.hint{color:var(--muted)}.status{display:flex;align-items:center;gap:10px;margin-top:16px;padding:12px 14px;background:var(--panel2);border-radius:12px}
+.dot{width:10px;height:10px;border-radius:50%;background:#8895a8}.dot.on{background:var(--accent);box-shadow:0 0 12px #72e0b0}
+button,.file-button{border:0;border-radius:10px;padding:11px 16px;background:var(--accent);color:#10251d;font-weight:700;cursor:pointer;font-size:14px}
+button.secondary{background:#35445b;color:var(--text)}button.danger{background:#59313a;color:#ffdce0}button:disabled{opacity:.45;cursor:not-allowed}
+.actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:14px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+label{display:block;font-weight:650;margin-bottom:6px}input[type=text]{width:100%;padding:12px;border:1px solid var(--line);border-radius:10px;background:#111925;color:var(--text);font:inherit}
+input[type=file]{display:block;width:100%;margin-top:8px;color:var(--muted)}.hint{font-size:13px;margin:7px 0 0}
+.rule{border:1px solid var(--line);border-radius:13px;padding:15px;margin-top:12px;background:#151d29}
+.rule-head{display:flex;justify-content:space-between;align-items:center;gap:10px}.keyword{font-size:18px;font-weight:750;overflow-wrap:anywhere}
+.file-list{margin:10px 0 0;padding-left:20px;color:var(--muted);font-size:13px}.file-list li{margin:4px 0;overflow-wrap:anywhere}
+.empty{color:var(--muted);text-align:center;padding:24px;border:1px dashed var(--line);border-radius:12px}
+.log{max-height:180px;overflow:auto;background:#111925;border-radius:10px;padding:10px 13px;color:var(--muted);font-size:13px}
+.log p{margin:5px 0}.notice{border-left:3px solid var(--accent);padding:8px 12px;background:#172b29;border-radius:5px;color:#c9f8e5;font-size:13px}
+@media(max-width:620px){.grid{grid-template-columns:1fr}.hero,.panel{padding:17px}main{margin-top:16px}}
+</style>
+</head>
+<body>
+<main>
+<section class="hero">
+  <h1>🎙️ Voice Trigger</h1>
+  <div class="sub">認識された文字の読みの近さを判定し、登録した音声ファイルをランダム再生！</div>
+  <div class="status"><span id="dot" class="dot"></span><span id="status">停止中</span></div>
+  <div class="actions">
+    <button id="start">▶ 音声認識を開始</button>
+    <button id="stop" class="secondary" disabled>■ 停止</button>
+  </div>
+  <p class="hint">マイクの使用を許可してください。認識中はこのページを開いたままにしてください。</p>
+</section>
+
+<section class="panel">
+  <h2>➕ キーワードを登録</h2>
+  <div class="grid">
+    <div>
+      <label for="keyword">反応させる言葉</label>
+      <input id="keyword" type="text" placeholder="例：マンメンミ！" maxlength="100">
+    </div>
+    <div>
+      <label for="audioFiles">再生する音声ファイル（複数選択OK）</label>
+      <input id="audioFiles" type="file" accept="audio/*" multiple>
+    </div>
+  </div>
+  <p class="hint">同じキーワードに複数の音声を登録すると、検知するたびにその中からランダムで1つ再生します。</p>
+  <div class="actions"><button id="add">このキーワードを登録</button></div>
+  <div class="rule" style="margin-top:16px">
+    <div class="rule-head"><label for="threshold" style="margin:0">音声類似度のしきい値</label><strong id="thresholdValue">80%</strong></div>
+    <input id="threshold" type="range" min="40" max="100" step="5" value="80" style="width:100%;accent-color:var(--accent);margin-top:12px">
+    <p class="hint">低いほど似ている言葉にも反応しやすくなり、高いほど厳密になります。</p>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>📚 登録済みキーワード</h2>
+  <div id="rules"><div class="empty">まだ登録されていません。</div></div>
+</section>
+
+<section class="panel">
+  <h2>📝 認識ログ</h2>
+  <div id="log" class="log"><p>ここに認識した言葉が表示されます。</p></div>
+  <p class="hint">※音声認識で得られた文字列を、ひらがな・カタカナの違いなどを整えて拍（モーラ）単位で比較する近似判定です。音声波形そのものを直接解析する方式ではありません。認識結果に漢字が含まれる場合、読み方の違いは判定できないことがあります。</p>
+</section>
+
+<p class="notice">このサイトは登録した音声ファイルをブラウザ内で扱います。音声ファイルやキーワードをサーバーへ送信・保存しません。ページを閉じたり再読み込みしたりすると登録内容は消えます。</p>
+</main>
+<script>
+(() => {
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const $ = id => document.getElementById(id);
+  let recognition = null, listening = false, restarting = false;
+  const rules = [];
+  const cooldowns = new Map();
+  const COOLDOWN_MS = 1800;
+
+  function log(message) {
+    const p = document.createElement('p');
+    p.textContent = `${new Date().toLocaleTimeString()}　${message}`;
+    const box = $('log');
+    if (box.querySelector('.empty')) box.innerHTML = '';
+    box.prepend(p);
+    while (box.children.length > 35) box.lastChild.remove();
+  }
+  function setStatus(message, on=false) {
+    $('status').textContent = message;
+    $('dot').classList.toggle('on', on);
+  }
+  // ひらがな・カタカナの違いなどを整えて、読みの近さを比較する
+  function normalizeKana(s) {
+    return s.toLowerCase().normalize('NFKC')
+      .replace(/[ァ-ヶ]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0x60))
+      .replace(/[ 　\t\r\n、。，．！？!?・ーｰ]/g, '')
+      .replace(/っ/g, 'つ');
+  }
+
+  // 小書き文字を前の文字とまとめ、拍（モーラ）に近い単位にする
+  function toMoraArray(text) {
+    const smallKana = new Set(Array.from('ゃゅょぁぃぅぇぉゎ'));
+    const result = [];
+    for (const ch of Array.from(text)) {
+      if (smallKana.has(ch) && result.length) result[result.length - 1] += ch;
+      else result.push(ch);
+    }
+    return result;
+  }
+
+  function similarity(a, b) {
+    const x = toMoraArray(normalizeKana(a));
+    const y = toMoraArray(normalizeKana(b));
+    if (!x.length || !y.length) return 0;
+    const dp = Array.from({length: x.length + 1}, (_, i) =>
+      Array.from({length: y.length + 1}, (_, j) => i === 0 ? j : (j === 0 ? i : 0))
+    );
+    for (let i = 1; i <= x.length; i++) {
+      for (let j = 1; j <= y.length; j++) {
+        const cost = x[i - 1] === y[j - 1] ? 0 : 1;
+        dp[i][j] = Math.min(dp[i-1][j] + 1, dp[i][j-1] + 1, dp[i-1][j-1] + cost);
+      }
+    }
+    return Math.max(0, Math.round((1 - dp[x.length][y.length] / Math.max(x.length, y.length)) * 100));
+  }
+
+  function getThreshold() {
+    return Number($('threshold').value);
+  }
+  function renderRules() {
+    const box = $('rules');
+    box.replaceChildren();
+    if (!rules.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty'; empty.textContent = 'まだ登録されていません。';
+      box.append(empty); return;
+    }
+    rules.forEach((rule, index) => {
+      const card = document.createElement('div'); card.className = 'rule';
+      const head = document.createElement('div'); head.className = 'rule-head';
+      const name = document.createElement('div'); name.className = 'keyword'; name.textContent = `「${rule.keyword}」`;
+      const del = document.createElement('button'); del.className = 'danger secondary'; del.textContent = '削除';
+      del.addEventListener('click', () => {
+        rules.splice(index, 1); renderRules(); log(`「${rule.keyword}」を削除しました`);
+      });
+      head.append(name, del);
+      const count = document.createElement('div'); count.className = 'hint';
+      count.textContent = `音声ファイル：${rule.files.length}個（検知ごとにランダム再生）`;
+      const list = document.createElement('ul'); list.className = 'file-list';
+      rule.files.forEach(file => { const li = document.createElement('li'); li.textContent = file.name; list.append(li); });
+      card.append(head, count, list); box.append(card);
+    });
+  }
+  function playRandom(rule) {
+    const now = Date.now(), last = cooldowns.get(rule.id) || 0;
+    if (now - last < COOLDOWN_MS) return;
+    cooldowns.set(rule.id, now);
+    const file = rule.files[Math.floor(Math.random() * rule.files.length)];
+    const url = URL.createObjectURL(file);
+    const audio = new Audio(url);
+    audio.addEventListener('ended', () => URL.revokeObjectURL(url), {once:true});
+    audio.addEventListener('error', () => { URL.revokeObjectURL(url); log(`音声を再生できませんでした：${file.name}`); }, {once:true});
+    audio.play().then(() => log(`🔊「${rule.keyword}」を検知 → ${file.name}`))
+      .catch(() => { URL.revokeObjectURL(url); log('音声を再生できませんでした。もう一度開始ボタンを押してみてください。'); });
+  }
+  function checkTranscript(transcript) {
+    if (!normalizeKana(transcript)) return;
+    log(`認識：${transcript}`);
+    const threshold = getThreshold();
+    rules.forEach(rule => {
+      const score = similarity(transcript, rule.keyword);
+      if (score >= threshold) {
+        log(`類似度 ${score}%（しきい値 ${threshold}%）→「${rule.keyword}」`);
+        playRandom(rule);
+      }
+    });
+  }
+  function startRecognition() {
+    if (!SpeechRecognition) {
+      setStatus('このブラウザは音声認識に対応していません');
+      log('Microsoft Edge または Google Chrome の最新版を試してください。');
+      return;
+    }
+    if (listening) return;
+    recognition = new SpeechRecognition();
+    recognition.lang = 'ja-JP';
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.onstart = () => {
+      listening = true; restarting = false;
+      setStatus('音声認識中… 話しかけてください', true);
+      $('start').disabled = true; $('stop').disabled = false;
+    };
+    recognition.onresult = event => {
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const text = event.results[i][0].transcript;
+        if (event.results[i].isFinal) checkTranscript(text);
+      }
+    };
+    recognition.onerror = event => {
+      log(`音声認識エラー：${event.error}`);
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        listening = false; setStatus('マイクの使用が許可されていません');
+        $('start').disabled = false; $('stop').disabled = true;
+      }
+    };
+    recognition.onend = () => {
+      if (listening && !restarting) {
+        restarting = true;
+        try { recognition.start(); } catch (_) { restarting = false; }
+      } else {
+        listening = false;
+        setStatus('停止中'); $('start').disabled = false; $('stop').disabled = true;
+      }
+    };
+    try { recognition.start(); } catch (e) { setStatus('開始できませんでした'); log(e.message); }
+  }
+  $('threshold').addEventListener('input', () => {
+    $('thresholdValue').textContent = `${$('threshold').value}%`;
+  });
+  $('start').addEventListener('click', startRecognition);
+  $('stop').addEventListener('click', () => {
+    listening = false; restarting = false;
+    if (recognition) recognition.stop();
+    setStatus('停止中'); $('start').disabled = false; $('stop').disabled = true;
+  });
+  $('add').addEventListener('click', () => {
+    const keyword = $('keyword').value.trim();
+    const files = Array.from($('audioFiles').files || []);
+    if (!keyword) { alert('キーワードを入力してください。'); return; }
+    if (!files.length) { alert('音声ファイルを1つ以上選択してください。'); return; }
+    if (files.some(f => !f.type.startsWith('audio/'))) { alert('音声ファイルを選択してください。'); return; }
+    rules.push({id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()+Math.random()), keyword, files});
+    renderRules(); log(`「${keyword}」を登録しました（${files.length}ファイル）`);
+    $('keyword').value = ''; $('audioFiles').value = '';
+  });
+})();
+</script>
+</body>
+</html>
