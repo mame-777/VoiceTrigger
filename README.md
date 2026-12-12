@@ -1,4 +1,4 @@
-[VoiceTrigger推奨版]([https://mame-777.github.io/VoiceTrigger/](https://mame-777.github.io/VoiceTrigger/version/voice_trigger_v2.html))
+[VoiceTrigger推奨版](https://mame-777.github.io/VoiceTrigger/version/voice_trigger_v2.html)
 
 [VoiceTrigger最新版（非推奨）](https://mame-777.github.io/VoiceTrigger/)
 
