@@ -1,0 +1,625 @@
+
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice Trigger V3.1</title>
+<style>
+body {
+  margin: 0;
+  padding: 20px;
+  background: #10131b;
+  color: #f3f5fb;
+  font-family: system-ui, sans-serif;
+}
+main { max-width: 850px; margin: auto; }
+.panel {
+  background: #1b2130;
+  border: 1px solid #30394d;
+  border-radius: 14px;
+  padding: 18px;
+  margin: 15px 0;
+}
+h1 { color: #9db4ff; }
+button {
+  padding: 10px 15px;
+  border: 0;
+  border-radius: 8px;
+  background: #7c9cff;
+  color: #101522;
+  font-weight: bold;
+  cursor: pointer;
+  margin: 4px;
+}
+button.secondary { background: #3a465f; color: white; }
+button.danger { background: #693b49; color: white; }
+input[type=text] {
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid #46516a;
+  background: #111827;
+  color: white;
+}
+input[type=range] { width: 250px; }
+.rule {
+  background: #242c3e;
+  padding: 12px;
+  border-radius: 9px;
+  margin: 8px 0;
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+small, .note { color: #aab4c8; }
+#log {
+  background: #0d1119;
+  padding: 12px;
+  height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-size: 13px;
+}
+</style>
+</head>
+<body>
+<main>
+<h1>🎙️ Voice Trigger <small>V3.1</small></h1>
+<p>話した言葉に反応して音声を再生するツール</p>
+
+<section class="panel">
+<h2>① キーワード登録</h2>
+<input id="keyword" type="text" placeholder="キーワード">
+<input id="files" type="file" accept="audio/*" multiple>
+<button id="addRule">登録する</button>
+<div id="rules">登録なし</div>
+</section>
+
+<section class="panel">
+<h2>② 判定設定</h2>
+<p>
+類似度しきい値：
+<strong id="thresholdValue">80%</strong>
+</p>
+<input id="threshold" type="range"
+min="40" max="100" step="5" value="80">
+
+<p>
+<label>
+<input id="readingMode" type="checkbox" checked>
+漢字を読み仮名に変換する
+</label>
+</p>
+<p id="engineStatus" class="note">
+漢字読み変換を準備中...
+</p>
+</section>
+
+<section class="panel">
+<h2>③ 音声認識</h2>
+<p id="status">停止中</p>
+<button id="start">認識開始</button>
+<button id="stop" class="secondary" disabled>停止</button>
+</section>
+
+<section class="panel">
+<h2>④ 認識ログ</h2>
+<div id="log">準備完了。</div>
+<button id="clearLog" class="secondary">ログ消去</button>
+<p class="note">
+※音声認識結果の文字列を比較します。
+声そのものの波形を比較する仕組みではありません。
+</p>
+</section>
+</main>
+
+<script>
+(() => {
+'use strict';
+
+const $ = id => document.getElementById(id);
+
+const rules = [];
+const cooldowns = new Map();
+const requests = new Map();
+const cache = new Map();
+
+let recognition = null;
+let running = false;
+let worker = null;
+let workerReady = false;
+let requestId = 0;
+
+const COOLDOWN = 1800;
+
+function log(message) {
+  const el = $('log');
+  el.textContent += '\n[' +
+    new Date().toLocaleTimeString('ja-JP') +
+    '] ' + message;
+  el.scrollTop = el.scrollHeight;
+}
+
+function basicNormalize(text) {
+  return String(text)
+    .normalize('NFKC')
+    .replace(/[ァ-ヶ]/g, ch =>
+      String.fromCharCode(ch.charCodeAt(0) - 0x60)
+    )
+    .toLowerCase()
+    .replace(/[ーｰ]/g, '')
+    .replace(/[っ]/g, 'つ')
+    .replace(/[\s\p{P}\p{S}]/gu, '');
+}
+
+function moraArray(text) {
+  const result = [];
+
+  for (const ch of Array.from(text)) {
+    if (/[ゃゅょぁぃぅぇぉゎ]/.test(ch) &&
+        result.length) {
+      result[result.length - 1] += ch;
+    } else {
+      result.push(ch);
+    }
+  }
+
+  return result;
+}
+
+function distance(a, b) {
+  const m = a.length;
+  const n = b.length;
+
+  if (!m) return n;
+  if (!n) return m;
+
+  let prev = Array.from(
+    {length: n + 1},
+    (_, i) => i
+  );
+
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(
+        cur[j - 1] + 1,
+        prev[j] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+    }
+
+    prev = cur;
+  }
+
+  return prev[n];
+}
+
+function similarity(a, b) {
+  const aa = moraArray(basicNormalize(a));
+  const bb = moraArray(basicNormalize(b));
+
+  if (!aa.length || !bb.length) return 0;
+
+  return Math.max(
+    0,
+    Math.round(
+      (1 - distance(aa, bb) /
+      Math.max(aa.length, bb.length)) * 100
+    )
+  );
+}
+
+// 漢字読み変換を別スレッドで処理
+function initializeWorker() {
+  const code = `
+    self.importScripts(
+      'https://unpkg.com/kuromoji@0.1.2/build/kuromoji.js'
+    );
+
+    self.postMessage({type:'library-loaded'});
+
+    self.kuromoji.builder({
+      dicPath:'https://unpkg.com/kuromoji@0.1.2/dict/'
+    }).build((err, tokenizer) => {
+      if (err) {
+        self.postMessage({
+          type:'error',
+          message:String(err)
+        });
+        return;
+      }
+
+      self.tokenizer = tokenizer;
+      self.postMessage({type:'ready'});
+    });
+
+    self.onmessage = event => {
+      const {id, text} = event.data;
+
+      try {
+        const tokens = self.tokenizer.tokenize(text);
+        let result = '';
+
+        for (const token of tokens) {
+          const reading =
+            token.reading && token.reading !== '*'
+            ? token.reading
+            : token.surface_form;
+
+          result += reading.replace(
+            /[ァ-ヶ]/g,
+            ch => String.fromCharCode(
+              ch.charCodeAt(0) - 0x60
+            )
+          );
+        }
+
+        self.postMessage({id, result});
+
+      } catch (error) {
+        self.postMessage({
+          id,
+          error:String(error)
+        });
+      }
+    };
+  `;
+
+  const blob = new Blob([code], {
+    type:'text/javascript'
+  });
+
+  const url = URL.createObjectURL(blob);
+
+  try {
+    worker = new Worker(url);
+
+    worker.onmessage = event => {
+      const data = event.data;
+
+      if (data.type === 'library-loaded') {
+        $('engineStatus').textContent =
+          '辞書を読み込み中...';
+      }
+
+      else if (data.type === 'ready') {
+        workerReady = true;
+
+        $('engineStatus').textContent =
+          '漢字読み変換：利用可能';
+
+        log('漢字読み変換の準備が完了しました。');
+        URL.revokeObjectURL(url);
+      }
+
+      else if (data.type === 'error') {
+        $('engineStatus').textContent =
+          '読み変換を利用できません（かな比較は可能）';
+
+        log('辞書読み込みエラー：' + data.message);
+        URL.revokeObjectURL(url);
+      }
+
+      else if (data.id !== undefined) {
+        const resolve = requests.get(data.id);
+
+        if (resolve) {
+          requests.delete(data.id);
+
+          resolve(
+            data.error
+              ? basicNormalize(data.error)
+              : basicNormalize(data.result)
+          );
+        }
+      }
+    };
+
+    worker.onerror = () => {
+      workerReady = false;
+      $('engineStatus').textContent =
+        '読み変換を利用できません（かな比較は可能）';
+
+      log('Workerエラーが発生しました。');
+      URL.revokeObjectURL(url);
+    };
+
+  } catch (error) {
+    $('engineStatus').textContent =
+      '読み変換を利用できません（かな比較は可能）';
+
+    log('Workerを起動できませんでした。');
+    URL.revokeObjectURL(url);
+  }
+}
+
+function convertReading(text) {
+  const fallback = basicNormalize(text);
+
+  if (!worker || !workerReady) {
+    return Promise.resolve(fallback);
+  }
+
+  if (cache.has(text)) {
+    return Promise.resolve(cache.get(text));
+  }
+
+  return new Promise(resolve => {
+    const id = ++requestId;
+
+    requests.set(id, result => {
+      cache.set(text, result);
+      resolve(result);
+    });
+
+    worker.postMessage({id, text});
+
+    setTimeout(() => {
+      if (requests.has(id)) {
+        requests.delete(id);
+        resolve(fallback);
+      }
+    }, 5000);
+  });
+}
+
+async function compareText(text) {
+  if ($('readingMode').checked) {
+    return await convertReading(text);
+  }
+
+  return basicNormalize(text);
+}
+
+function renderRules() {
+  const root = $('rules');
+  root.replaceChildren();
+
+  if (!rules.length) {
+    root.textContent = '登録なし';
+    return;
+  }
+
+  rules.forEach((rule, index) => {
+    const div = document.createElement('div');
+    div.className = 'rule';
+
+    const info = document.createElement('div');
+    const title = document.createElement('strong');
+    title.textContent = rule.keyword;
+
+    const small = document.createElement('small');
+    small.textContent =
+      '音声ファイル ' + rule.files.length + '個';
+
+    info.append(title, document.createElement('br'), small);
+
+    const test = document.createElement('button');
+    test.className = 'secondary';
+    test.textContent = '試聴';
+    test.onclick = () => playRandom(rule);
+
+    const del = document.createElement('button');
+    del.className = 'danger';
+    del.textContent = '削除';
+
+    del.onclick = () => {
+      rule.files.forEach(file =>
+        URL.revokeObjectURL(file.url)
+      );
+
+      rules.splice(index, 1);
+      renderRules();
+    };
+
+    div.append(info, test, del);
+    root.append(div);
+  });
+}
+
+function playRandom(rule) {
+  if (!rule.files.length) return;
+
+  const file = rule.files[
+    Math.floor(Math.random() * rule.files.length)
+  ];
+
+  const audio = new Audio(file.url);
+
+  audio.play().catch(error => {
+    log('音声再生エラー：' + error.message);
+  });
+}
+
+$('addRule').onclick = () => {
+  const keyword = $('keyword').value.trim();
+  const files = Array.from($('files').files || []);
+
+  if (!keyword) {
+    alert('キーワードを入力してください。');
+    return;
+  }
+
+  if (!files.length) {
+    alert('音声ファイルを選択してください。');
+    return;
+  }
+
+  let rule = rules.find(r =>
+    basicNormalize(r.keyword) === basicNormalize(keyword)
+  );
+
+  if (!rule) {
+    rule = {keyword, files:[]};
+    rules.push(rule);
+  }
+
+  files.forEach(file => {
+    rule.files.push({
+      name:file.name,
+      url:URL.createObjectURL(file)
+    });
+  });
+
+  $('keyword').value = '';
+  $('files').value = '';
+
+  renderRules();
+
+  log(
+    '登録：' + keyword +
+    '（音声 ' + files.length + '個）'
+  );
+};
+
+$('threshold').oninput = () => {
+  $('thresholdValue').textContent =
+    $('threshold').value + '%';
+};
+
+$('clearLog').onclick = () => {
+  $('log').textContent = 'ログを消去しました。';
+};
+
+initializeWorker();
+
+const SpeechRecognition =
+  window.SpeechRecognition ||
+  window.webkitSpeechRecognition;
+
+if (!SpeechRecognition) {
+  $('start').disabled = true;
+  $('status').textContent =
+    'このブラウザは音声認識に未対応です。';
+
+} else {
+  recognition = new SpeechRecognition();
+
+  recognition.lang = 'ja-JP';
+  recognition.continuous = true;
+  recognition.interimResults = false;
+
+  recognition.onstart = () => {
+    running = true;
+    $('status').textContent = '認識中';
+    $('start').disabled = true;
+    $('stop').disabled = false;
+    log('音声認識を開始しました。');
+  };
+
+  recognition.onresult = async event => {
+    for (
+      let i = event.resultIndex;
+      i < event.results.length;
+      i++
+    ) {
+      if (!event.results[i].isFinal) continue;
+
+      const spoken =
+        event.results[i][0].transcript.trim();
+
+      if (!spoken) continue;
+
+      const normalized = await compareText(spoken);
+
+      log(
+        '認識：「' + spoken + '」' +
+        ' → ' + normalized
+      );
+
+      const threshold = Number($('threshold').value);
+
+      for (const rule of rules) {
+        const target = await compareText(rule.keyword);
+
+        const score = similarity(normalized, target);
+
+        log(
+          rule.keyword + '：' +
+          score + '%（しきい値 ' +
+          threshold + '%）'
+        );
+
+        const last = cooldowns.get(rule) || 0;
+
+        if (
+          score >= threshold &&
+          Date.now() - last >= COOLDOWN
+        ) {
+          cooldowns.set(rule, Date.now());
+
+          log('▶ 検知！「' + rule.keyword + '」');
+
+          playRandom(rule);
+        }
+      }
+    }
+  };
+
+  recognition.onerror = event => {
+    log('音声認識エラー：' + event.error);
+
+    if (
+      event.error === 'not-allowed' ||
+      event.error === 'service-not-allowed'
+    ) {
+      running = false;
+      $('status').textContent = 'マイクの許可が必要です';
+      $('start').disabled = false;
+      $('stop').disabled = true;
+    }
+  };
+
+  recognition.onend = () => {
+    if (running) {
+      try {
+        recognition.start();
+      } catch (error) {}
+    } else {
+      $('status').textContent = '停止中';
+      $('start').disabled = false;
+      $('stop').disabled = true;
+    }
+  };
+}
+
+$('start').onclick = () => {
+  if (!recognition) return;
+
+  running = true;
+
+  try {
+    recognition.start();
+  } catch (error) {
+    running = false;
+    log('開始できませんでした：' + error.message);
+  }
+};
+
+$('stop').onclick = () => {
+  running = false;
+
+  if (recognition) recognition.stop();
+
+  $('status').textContent = '停止中';
+  $('start').disabled = false;
+  $('stop').disabled = true;
+};
+
+window.addEventListener('beforeunload', () => {
+  rules.forEach(rule => {
+    rule.files.forEach(file =>
+      URL.revokeObjectURL(file.url)
+    );
+  });
+
+  if (worker) worker.terminate();
+});
+
+})();
+</script>
+</body>
+</html>
